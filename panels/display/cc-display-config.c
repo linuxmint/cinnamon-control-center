@@ -659,6 +659,86 @@ cc_display_config_get_cloning_modes (CcDisplayConfig *self)
   return CC_DISPLAY_CONFIG_GET_CLASS (self)->get_cloning_modes (self);
 }
 
+GList *
+cc_display_config_get_clone_group (CcDisplayConfig  *self,
+                                   CcDisplayMonitor *monitor)
+{
+  g_return_val_if_fail (CC_IS_DISPLAY_CONFIG (self), NULL);
+  return CC_DISPLAY_CONFIG_GET_CLASS (self)->get_clone_group (self, monitor);
+}
+
+void
+cc_display_config_set_clone_target (CcDisplayConfig  *self,
+                                    CcDisplayMonitor *monitor,
+                                    CcDisplayMonitor *target)
+{
+  g_return_if_fail (CC_IS_DISPLAY_CONFIG (self));
+  CC_DISPLAY_CONFIG_GET_CLASS (self)->set_clone_target (self, monitor, target);
+}
+
+gboolean
+cc_display_config_monitor_is_cloned (CcDisplayConfig  *self,
+                                     CcDisplayMonitor *monitor)
+{
+  g_autoptr(GList) group = cc_display_config_get_clone_group (self, monitor);
+
+  return group != NULL;
+}
+
+/* Returns the modes (by resolution) that every monitor in the list supports,
+ * from the first monitor's own mode list, so a group of mirrored outputs can
+ * be offered only the resolutions all of them are able to display. */
+GList *
+cc_display_config_get_common_modes (GList *monitors)
+{
+  GList *common = NULL;
+  GList *l, *ll, *lll;
+  CcDisplayMonitor *first;
+
+  if (!monitors)
+    return NULL;
+
+  first = CC_DISPLAY_MONITOR (monitors->data);
+
+  for (l = cc_display_monitor_get_modes (first); l; l = l->next)
+    {
+      CcDisplayMode *mode = l->data;
+      gint w, h;
+      gboolean valid = TRUE;
+
+      cc_display_mode_get_resolution (mode, &w, &h);
+
+      for (ll = monitors->next; ll; ll = ll->next)
+        {
+          CcDisplayMonitor *other = ll->data;
+          gboolean found = FALSE;
+
+          for (lll = cc_display_monitor_get_modes (other); lll; lll = lll->next)
+            {
+              gint ow, oh;
+
+              cc_display_mode_get_resolution (CC_DISPLAY_MODE (lll->data), &ow, &oh);
+              if (ow == w && oh == h)
+                {
+                  found = TRUE;
+                  break;
+                }
+            }
+
+          if (!found)
+            {
+              valid = FALSE;
+              break;
+            }
+        }
+
+      if (valid)
+        common = g_list_prepend (common, mode);
+    }
+
+  return g_list_reverse (common);
+}
+
 gboolean
 cc_display_config_is_layout_logical (CcDisplayConfig *self)
 {

@@ -333,6 +333,13 @@ static void
 cc_display_config_dbus_make_linear (CcDisplayConfigDBus *self);
 static void
 gather_clone_modes (CcDisplayConfigDBus *self);
+static GList *
+cc_display_config_dbus_get_clone_group (CcDisplayConfig *pself,
+                                        CcDisplayMonitor *pmonitor);
+static void
+cc_display_config_dbus_set_clone_target (CcDisplayConfig *pself,
+                                         CcDisplayMonitor *pmonitor,
+                                         CcDisplayMonitor *ptarget);
 
 
 static const char *
@@ -1202,6 +1209,80 @@ cc_display_config_dbus_set_cloning (CcDisplayConfig *pself,
     }
 }
 
+/* Returns the other monitors currently sharing a logical monitor (i.e. a
+ * clone/mirror group) with `pmonitor`, or NULL if it is on its own. */
+static GList *
+cc_display_config_dbus_get_clone_group (CcDisplayConfig *pself,
+                                        CcDisplayMonitor *pmonitor)
+{
+  CcDisplayMonitorDBus *monitor = CC_DISPLAY_MONITOR_DBUS (pmonitor);
+  GList *result = NULL;
+  GHashTableIter iter;
+  gpointer key;
+
+  if (!monitor->logical_monitor)
+    return NULL;
+
+  g_hash_table_iter_init (&iter, monitor->logical_monitor->monitors);
+  while (g_hash_table_iter_next (&iter, &key, NULL))
+    {
+      if (key != monitor)
+        result = g_list_prepend (result, key);
+    }
+
+  return result;
+}
+
+/* Moves `pmonitor` into the clone group of `ptarget`, so the two (or more,
+ * if `ptarget` was already part of a group) share one logical monitor and
+ * therefore mirror each other, while every other monitor is left untouched.
+ * With `ptarget` NULL, `pmonitor` is instead split off into its own logical
+ * monitor again, independent from whatever group it was in. */
+static void
+cc_display_config_dbus_set_clone_target (CcDisplayConfig *pself,
+                                         CcDisplayMonitor *pmonitor,
+                                         CcDisplayMonitor *ptarget)
+{
+  CcDisplayConfigDBus *self = CC_DISPLAY_CONFIG_DBUS (pself);
+  CcDisplayMonitorDBus *monitor = CC_DISPLAY_MONITOR_DBUS (pmonitor);
+  CcDisplayMonitorDBus *target = ptarget ? CC_DISPLAY_MONITOR_DBUS (ptarget) : NULL;
+
+  g_return_if_fail (monitor->logical_monitor != NULL);
+
+  if (target)
+    {
+      CcDisplayMode *closest;
+
+      g_return_if_fail (target->logical_monitor != NULL);
+
+      if (monitor->logical_monitor == target->logical_monitor)
+        return;
+
+      closest = cc_display_monitor_dbus_get_closest_mode (monitor, CC_DISPLAY_MODE_DBUS (target->current_mode));
+
+      cc_display_monitor_dbus_set_logical_monitor (monitor, target->logical_monitor);
+
+      if (closest)
+        monitor->current_mode = closest;
+    }
+  else
+    {
+      CcDisplayLogicalMonitor *logical_monitor;
+
+      if (g_hash_table_size (monitor->logical_monitor->monitors) <= 1)
+        return;
+
+      logical_monitor = g_object_new (CC_TYPE_DISPLAY_LOGICAL_MONITOR, NULL);
+      cc_display_monitor_dbus_set_logical_monitor (monitor, logical_monitor);
+      cc_display_config_dbus_append_right (self, logical_monitor);
+      register_logical_monitor (self, logical_monitor);
+    }
+
+  g_signal_emit_by_name (monitor, "active");
+  g_signal_emit_by_name (monitor, "position-changed");
+  g_signal_emit_by_name (monitor, "mode");
+}
+
 static GList *
 cc_display_config_dbus_get_cloning_modes (CcDisplayConfig *pself)
 {
@@ -1624,6 +1705,8 @@ cc_display_config_dbus_class_init (CcDisplayConfigDBusClass *klass)
   parent_class->is_cloning = cc_display_config_dbus_is_cloning;
   parent_class->set_cloning = cc_display_config_dbus_set_cloning;
   parent_class->get_cloning_modes = cc_display_config_dbus_get_cloning_modes;
+  parent_class->get_clone_group = cc_display_config_dbus_get_clone_group;
+  parent_class->set_clone_target = cc_display_config_dbus_set_clone_target;
   parent_class->is_layout_logical = cc_display_config_dbus_is_layout_logical;
   parent_class->is_scaled_mode_valid = cc_display_config_dbus_is_scaled_mode_valid;
   parent_class->set_minimum_size = cc_display_config_dbus_set_minimum_size;
