@@ -153,6 +153,11 @@ struct _CcDisplayConfigClass
   void     (*set_cloning)       (CcDisplayConfig  *self,
                                  gboolean          clone);
   GList*   (*get_cloning_modes) (CcDisplayConfig  *self);
+  GList*   (*get_clone_group)   (CcDisplayConfig  *self,
+                                 CcDisplayMonitor *monitor);
+  void     (*set_clone_target)  (CcDisplayConfig  *self,
+                                 CcDisplayMonitor *monitor,
+                                 CcDisplayMonitor *target);
   gboolean (*is_layout_logical) (CcDisplayConfig  *self);
   void     (*set_minimum_size)  (CcDisplayConfig  *self,
                                  int               width,
@@ -177,6 +182,18 @@ gboolean          cc_display_config_is_cloning              (CcDisplayConfig    
 void              cc_display_config_set_cloning             (CcDisplayConfig    *config,
                                                              gboolean            clone);
 GList*            cc_display_config_get_cloning_modes       (CcDisplayConfig    *config);
+
+/* Lets a single monitor be mirrored with another one (or un-mirrored, with
+ * target NULL) without forcing every other monitor into the same group, so
+ * a subset of outputs can clone each other while the rest stay independent. */
+GList*            cc_display_config_get_clone_group         (CcDisplayConfig    *config,
+                                                             CcDisplayMonitor   *monitor);
+void              cc_display_config_set_clone_target        (CcDisplayConfig    *config,
+                                                             CcDisplayMonitor   *monitor,
+                                                             CcDisplayMonitor   *target);
+gboolean          cc_display_config_monitor_is_cloned       (CcDisplayConfig    *config,
+                                                             CcDisplayMonitor   *monitor);
+GList*            cc_display_config_get_common_modes        (GList              *monitors);
 
 void              cc_display_config_set_mode_on_all_outputs (CcDisplayConfig *config,
                                                              CcDisplayMode   *mode);

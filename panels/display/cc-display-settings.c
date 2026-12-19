@@ -54,6 +54,10 @@ struct _CcDisplaySettings
   GtkWidget        *underscanning_row;
   GtkWidget        *underscanning_switch;
 
+  GtkWidget        *mirror_row;
+  GtkWidget        *mirror_combo;
+  GtkListStore     *mirror_list;
+
 };
 
 typedef struct _CcDisplaySettings CcDisplaySettings;
@@ -227,6 +231,8 @@ cc_display_settings_rebuild_ui (CcDisplaySettings *self)
   gint n_scales = 0;
   gint mode_width, mode_height;
   const gdouble *scales, *scale;
+  g_autoptr(GList) clone_group = NULL;
+  gboolean effectively_cloned;
 
   self->idle_udpate_id = 0;
 
@@ -237,14 +243,19 @@ cc_display_settings_rebuild_ui (CcDisplaySettings *self)
       gtk_widget_set_sensitive (self->resolution_combo, FALSE);
       gtk_widget_set_sensitive (self->scale_row, FALSE);
       gtk_widget_set_sensitive (self->underscanning_row, FALSE);
+      gtk_widget_set_visible (self->mirror_row, FALSE);
 
       return G_SOURCE_REMOVE;
     }
+
+  clone_group = cc_display_config_get_clone_group (self->config, self->selected_output);
+  effectively_cloned = cc_display_config_is_cloning (self->config) || clone_group != NULL;
 
   g_object_freeze_notify ((GObject*) self->orientation_combo);
   g_object_freeze_notify ((GObject*) self->refresh_rate_combo);
   g_object_freeze_notify ((GObject*) self->resolution_combo);
   g_object_freeze_notify ((GObject*) self->underscanning_switch);
+  g_object_freeze_notify ((GObject*) self->mirror_combo);
 
   cc_display_monitor_get_geometry (self->selected_output, NULL, NULL, &width, &height);
 
@@ -295,7 +306,7 @@ cc_display_settings_rebuild_ui (CcDisplaySettings *self)
     }
 
   /* Only show refresh rate if we are not in cloning mode. */
-  if (!cc_display_config_is_cloning (self->config))
+  if (!effectively_cloned)
     {
       GList *item;
       gdouble freq;
@@ -349,6 +360,13 @@ cc_display_settings_rebuild_ui (CcDisplaySettings *self)
 
   if (cc_display_config_is_cloning (self->config))
     modes = g_list_copy (cc_display_config_get_cloning_modes (self->config));
+  else if (clone_group)
+    {
+      GList *group_with_self = g_list_prepend (g_list_copy (clone_group), self->selected_output);
+
+      modes = cc_display_config_get_common_modes (group_with_self);
+      g_list_free (group_with_self);
+    }
   else
     modes = g_list_copy (cc_display_monitor_get_modes (self->selected_output));
 
@@ -467,16 +485,63 @@ cc_display_settings_rebuild_ui (CcDisplaySettings *self)
 
   gtk_widget_set_visible (self->underscanning_row,
                           cc_display_monitor_supports_underscanning (self->selected_output) &&
-                          !cc_display_config_is_cloning (self->config));
+                          !effectively_cloned);
   gtk_widget_set_sensitive (self->underscanning_row, TRUE);
   gtk_switch_set_active (GTK_SWITCH (self->underscanning_switch),
                          cc_display_monitor_get_underscanning (self->selected_output));
+
+  /* "Mirror with" lets one monitor clone another specific one (or several,
+   * if that one is already part of a group) while every other monitor keeps
+   * its own independent layout. Hidden while the "mirror everything" preset
+   * is active, since every output is already in one single group then. */
+  gtk_list_store_clear (self->mirror_list);
+
+  if (cc_display_monitor_is_active (self->selected_output) &&
+      !cc_display_config_is_cloning (self->config) &&
+      cc_display_config_count_useful_monitors (self->config) > 1)
+    {
+      GList *monitors, *m;
+      GtkTreeIter iter;
+
+      gtk_widget_set_visible (self->mirror_row, TRUE);
+
+      gtk_list_store_append (self->mirror_list, &iter);
+      gtk_list_store_set (self->mirror_list, &iter,
+                          0, _("None"),
+                          1, NULL,
+                          -1);
+      if (!clone_group)
+        gtk_combo_box_set_active_iter (GTK_COMBO_BOX (self->mirror_combo), &iter);
+
+      monitors = cc_display_config_get_ui_sorted_monitors (self->config);
+      for (m = monitors; m != NULL; m = m->next)
+        {
+          CcDisplayMonitor *output = m->data;
+
+          if (output == self->selected_output || !cc_display_monitor_is_active (output))
+            continue;
+
+          gtk_list_store_append (self->mirror_list, &iter);
+          gtk_list_store_set (self->mirror_list, &iter,
+                              0, cc_display_monitor_get_display_name (output),
+                              1, output,
+                              -1);
+
+          if (g_list_find (clone_group, output))
+            gtk_combo_box_set_active_iter (GTK_COMBO_BOX (self->mirror_combo), &iter);
+        }
+    }
+  else
+    {
+      gtk_widget_set_visible (self->mirror_row, FALSE);
+    }
 
   self->updating = TRUE;
   g_object_thaw_notify ((GObject*) self->orientation_combo);
   g_object_thaw_notify ((GObject*) self->refresh_rate_combo);
   g_object_thaw_notify ((GObject*) self->resolution_combo);
   g_object_thaw_notify ((GObject*) self->underscanning_switch);
+  g_object_thaw_notify ((GObject*) self->mirror_combo);
   self->updating = FALSE;
 
   return G_SOURCE_REMOVE;
@@ -594,6 +659,27 @@ on_scale_selection_changed_cb (GtkComboBox       *box,
 }
 
 static void
+on_mirror_selection_changed_cb (GtkComboBox       *box,
+                                GParamSpec        *pspec,
+                                CcDisplaySettings *self)
+{
+  GtkTreeIter iter;
+  g_autoptr(CcDisplayMonitor) target = NULL;
+
+  if (self->updating)
+    return;
+
+  if (!gtk_combo_box_get_active_iter (box, &iter))
+    return;
+
+  gtk_tree_model_get (GTK_TREE_MODEL (self->mirror_list), &iter, 1, &target, -1);
+
+  cc_display_config_set_clone_target (self->config, self->selected_output, target);
+
+  g_signal_emit_by_name (self, "updated", self->selected_output);
+}
+
+static void
 on_underscanning_switch_active_changed_cb (GtkWidget         *widget,
                                            GParamSpec        *pspec,
                                            CcDisplaySettings *self)
@@ -672,6 +758,7 @@ cc_display_settings_finalize (GObject *object)
   g_clear_object (&self->refresh_rate_list);
   g_clear_object (&self->resolution_list);
   g_clear_object (&self->scale_list);
+  g_clear_object (&self->mirror_list);
   g_clear_object (&self->builder);
 
   if (self->idle_udpate_id)
@@ -735,11 +822,15 @@ cc_display_settings_init (CcDisplaySettings *self)
   self->underscanning_row = WID ("underscanning_row");
   self->underscanning_switch = WID ("underscanning_switch");
 
+  self->mirror_row = WID ("mirror_row");
+  self->mirror_combo = WID ("mirror_combo");
+
   gtk_builder_add_callback_symbol (self->builder, "on_orientation_selection_changed_cb", G_CALLBACK (on_orientation_selection_changed_cb));
   gtk_builder_add_callback_symbol (self->builder, "on_refresh_rate_selection_changed_cb", G_CALLBACK (on_refresh_rate_selection_changed_cb));
   gtk_builder_add_callback_symbol (self->builder, "on_resolution_selection_changed_cb", G_CALLBACK (on_resolution_selection_changed_cb));
   gtk_builder_add_callback_symbol (self->builder, "on_scale_selection_changed_cb", G_CALLBACK (on_scale_selection_changed_cb));
   gtk_builder_add_callback_symbol (self->builder, "on_underscanning_switch_active_changed_cb", G_CALLBACK (on_underscanning_switch_active_changed_cb));
+  gtk_builder_add_callback_symbol (self->builder, "on_mirror_selection_changed_cb", G_CALLBACK (on_mirror_selection_changed_cb));
 
   GtkCellRenderer *renderer;
 
@@ -790,6 +881,19 @@ cc_display_settings_init (CcDisplaySettings *self)
                               renderer,
                               TRUE);
   gtk_cell_layout_set_attributes (GTK_CELL_LAYOUT (self->resolution_combo), renderer,
+                                  "text", 0,
+                                  NULL);
+  gtk_cell_renderer_set_visible (renderer, TRUE);
+
+  self->mirror_list = gtk_list_store_new (2, G_TYPE_STRING, CC_TYPE_DISPLAY_MONITOR);
+
+  gtk_combo_box_set_model (GTK_COMBO_BOX (self->mirror_combo), GTK_TREE_MODEL (self->mirror_list));
+  gtk_cell_layout_clear (GTK_CELL_LAYOUT (self->mirror_combo));
+  renderer = gtk_cell_renderer_text_new ();
+  gtk_cell_layout_pack_start (GTK_CELL_LAYOUT (self->mirror_combo),
+                              renderer,
+                              TRUE);
+  gtk_cell_layout_set_attributes (GTK_CELL_LAYOUT (self->mirror_combo), renderer,
                                   "text", 0,
                                   NULL);
   gtk_cell_renderer_set_visible (renderer, TRUE);

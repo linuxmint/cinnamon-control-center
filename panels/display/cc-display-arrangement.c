@@ -20,6 +20,7 @@
  */
 
 #include <math.h>
+#include <glib/gi18n.h>
 #include "cc-display-arrangement.h"
 #include "cc-display-config.h"
 #include "cc-display-labeler.h"
@@ -749,6 +750,526 @@ cc_display_arrangement_draw (GtkWidget *widget,
   return TRUE;
 }
 
+/* Context data for the per-monitor popup menu, built fresh each time it is
+ * opened and freed with each of its menu items. */
+typedef enum
+{
+  MONITOR_MENU_RESOLUTION,
+  MONITOR_MENU_REFRESH_RATE,
+  MONITOR_MENU_ROTATION,
+  MONITOR_MENU_SCALE,
+  MONITOR_MENU_MIRROR_TOGGLE,
+  MONITOR_MENU_UNMIRROR,
+} MonitorMenuAction;
+
+typedef struct
+{
+  CcDisplayArrangement *arrangement;
+  /* A ref on the config that was live when the menu was built. The menu
+   * runs its own nested main loop while open, during which the arrangement's
+   * live ->config can be replaced (e.g. a monitor hotplug signal from
+   * muffin); holding this ref keeps it, and every monitor/mode object the
+   * payload below points to, alive for as long as the menu (and this data)
+   * exists, so a click can never act on or dereference anything freed. */
+  CcDisplayConfig       *config;
+  /* The monitor that was right-clicked to open the menu. */
+  CcDisplayMonitor      *anchor;
+  MonitorMenuAction      action;
+
+  /* Payload, only the member matching `action` is meaningful. */
+  CcDisplayMonitor     *other; /* MIRROR_TOGGLE */
+  CcDisplayMode        *mode;  /* RESOLUTION, REFRESH_RATE */
+  CcDisplayRotation     rotation; /* ROTATION */
+  gdouble               scale; /* SCALE */
+} MonitorMenuData;
+
+static MonitorMenuData *
+monitor_menu_data_new (CcDisplayArrangement *self,
+                       CcDisplayMonitor     *anchor,
+                       MonitorMenuAction     action)
+{
+  MonitorMenuData *data = g_new0 (MonitorMenuData, 1);
+
+  data->arrangement = self;
+  data->config = g_object_ref (self->config);
+  data->anchor = anchor;
+  data->action = action;
+
+  return data;
+}
+
+static void
+monitor_menu_data_free (gpointer p, GClosure *closure)
+{
+  MonitorMenuData *data = p;
+
+  g_clear_object (&data->config);
+  g_free (data);
+}
+
+static void
+monitor_menu_changed (CcDisplayArrangement *self)
+{
+  gtk_widget_queue_draw (GTK_WIDGET (self));
+  g_signal_emit_by_name (G_OBJECT (self), "updated");
+}
+
+/* Resolution and refresh rate live on the monitor itself, so a mirror group
+ * needs every member updated explicitly; rotation and scale live on the
+ * shared logical monitor instead, so setting them on `anchor` alone already
+ * affects the whole group it may be part of. */
+static void
+apply_mode_to_group (CcDisplayConfig  *config,
+                     CcDisplayMonitor *anchor,
+                     CcDisplayMode    *mode)
+{
+  if (cc_display_config_is_cloning (config))
+    {
+      cc_display_config_set_mode_on_all_outputs (config, mode);
+    }
+  else
+    {
+      g_autoptr(GList) clone_group = cc_display_config_get_clone_group (config, anchor);
+      GList *l;
+
+      cc_display_monitor_set_mode (anchor, mode);
+      for (l = clone_group; l; l = l->next)
+        cc_display_monitor_set_mode (CC_DISPLAY_MONITOR (l->data), mode);
+    }
+}
+
+static void
+on_monitor_menu_radio_toggled_cb (GtkCheckMenuItem *item,
+                                  MonitorMenuData  *data)
+{
+  if (!gtk_check_menu_item_get_active (item))
+    return;
+
+  switch (data->action)
+    {
+    case MONITOR_MENU_RESOLUTION:
+      apply_mode_to_group (data->config, data->anchor, data->mode);
+      break;
+    case MONITOR_MENU_REFRESH_RATE:
+      cc_display_monitor_set_mode (data->anchor, data->mode);
+      break;
+    case MONITOR_MENU_ROTATION:
+      cc_display_monitor_set_rotation (data->anchor, data->rotation);
+      break;
+    case MONITOR_MENU_SCALE:
+      cc_display_monitor_set_scale (data->anchor, data->scale);
+      break;
+    default:
+      g_assert_not_reached ();
+    }
+
+  monitor_menu_changed (data->arrangement);
+}
+
+static void
+on_mirror_toggle_cb (GtkCheckMenuItem *item,
+                     MonitorMenuData  *data)
+{
+  gboolean active = gtk_check_menu_item_get_active (item);
+
+  cc_display_config_set_clone_target (data->config, data->other,
+                                      active ? data->anchor : NULL);
+
+  monitor_menu_changed (data->arrangement);
+}
+
+static void
+on_unmirror_cb (GtkMenuItem      *item,
+                MonitorMenuData  *data)
+{
+  cc_display_config_set_clone_target (data->config, data->anchor, NULL);
+
+  monitor_menu_changed (data->arrangement);
+}
+
+static GtkWidget *
+append_submenu (GtkWidget   *menu,
+                const char  *label)
+{
+  GtkWidget *item, *submenu;
+
+  item = gtk_menu_item_new_with_label (label);
+  submenu = gtk_menu_new ();
+  gtk_menu_item_set_submenu (GTK_MENU_ITEM (item), submenu);
+  gtk_widget_show (item);
+  gtk_menu_shell_append (GTK_MENU_SHELL (menu), item);
+
+  return submenu;
+}
+
+static gint
+sort_modes_by_area_desc (CcDisplayMode *a,
+                         CcDisplayMode *b)
+{
+  gint wa, ha, wb, hb;
+  gint res;
+
+  cc_display_mode_get_resolution (a, &wa, &ha);
+  cc_display_mode_get_resolution (b, &wb, &hb);
+
+  res = wb * hb - wa * ha;
+  if (res == 0)
+    return wb - wa;
+  return res;
+}
+
+/* The unique resolutions (by w×h) among `output`'s own modes, largest first. */
+static GList *
+unique_resolution_modes (CcDisplayConfig  *config,
+                         CcDisplayMonitor *output)
+{
+  GList *modes, *item, *unique = NULL, *l;
+
+  modes = g_list_copy (cc_display_monitor_get_modes (output));
+  modes = g_list_reverse (modes);
+
+  for (item = modes; item; item = item->next)
+    {
+      CcDisplayMode *mode = item->data;
+      gint w, h;
+      gboolean dup = FALSE;
+
+      if (!cc_display_config_is_scaled_mode_valid (config, mode, 1.0))
+        continue;
+
+      cc_display_mode_get_resolution (mode, &w, &h);
+
+      for (l = unique; l; l = l->next)
+        {
+          gint uw, uh;
+
+          cc_display_mode_get_resolution (CC_DISPLAY_MODE (l->data), &uw, &uh);
+          if (uw == w && uh == h)
+            {
+              dup = TRUE;
+              break;
+            }
+        }
+
+      if (!dup)
+        unique = g_list_prepend (unique, mode);
+    }
+
+  g_list_free (modes);
+
+  return g_list_sort (unique, (GCompareFunc) sort_modes_by_area_desc);
+}
+
+static void
+build_resolution_submenu (GtkWidget             *submenu,
+                          CcDisplayArrangement  *self,
+                          CcDisplayMonitor      *anchor)
+{
+  g_autoptr(GList) modes = unique_resolution_modes (self->config, anchor);
+  CcDisplayMode *current = cc_display_monitor_get_mode (anchor);
+  GSList *group = NULL;
+  GList *l;
+
+  for (l = modes; l; l = l->next)
+    {
+      CcDisplayMode *mode = l->data;
+      MonitorMenuData *data;
+      GtkWidget *item;
+      gint w, h;
+      g_autofree gchar *label = NULL;
+
+      cc_display_mode_get_resolution (mode, &w, &h);
+      label = g_strdup_printf ("%d \xc3\x97 %d", w, h);
+
+      item = gtk_radio_menu_item_new_with_label (group, label);
+      group = gtk_radio_menu_item_get_group (GTK_RADIO_MENU_ITEM (item));
+      gtk_check_menu_item_set_active (GTK_CHECK_MENU_ITEM (item), mode == current);
+      gtk_widget_show (item);
+      gtk_menu_shell_append (GTK_MENU_SHELL (submenu), item);
+
+      data = monitor_menu_data_new (self, anchor, MONITOR_MENU_RESOLUTION);
+      data->mode = mode;
+
+      g_signal_connect_data (item, "toggled",
+                             G_CALLBACK (on_monitor_menu_radio_toggled_cb), data,
+                             monitor_menu_data_free, 0);
+    }
+}
+
+static void
+build_refresh_rate_submenu (GtkWidget            *submenu,
+                            CcDisplayArrangement *self,
+                            CcDisplayMonitor     *anchor)
+{
+  CcDisplayMode *current = cc_display_monitor_get_mode (anchor);
+  GList *modes, *item;
+  GSList *group = NULL;
+  gint width, height;
+
+  if (!current)
+    return;
+
+  cc_display_mode_get_resolution (current, &width, &height);
+
+  modes = g_list_copy (cc_display_monitor_get_modes (anchor));
+  modes = g_list_reverse (modes);
+
+  for (item = modes; item; item = item->next)
+    {
+      CcDisplayMode *mode = item->data;
+      MonitorMenuData *data;
+      GtkWidget *menu_item;
+      gint w, h;
+      g_autofree gchar *label = NULL;
+
+      cc_display_mode_get_resolution (mode, &w, &h);
+      if (w != width || h != height)
+        continue;
+
+      label = g_strdup_printf (_("%.2lf Hz"), cc_display_mode_get_freq_f (mode));
+
+      menu_item = gtk_radio_menu_item_new_with_label (group, label);
+      group = gtk_radio_menu_item_get_group (GTK_RADIO_MENU_ITEM (menu_item));
+      gtk_check_menu_item_set_active (GTK_CHECK_MENU_ITEM (menu_item), mode == current);
+      gtk_widget_show (menu_item);
+      gtk_menu_shell_append (GTK_MENU_SHELL (submenu), menu_item);
+
+      data = monitor_menu_data_new (self, anchor, MONITOR_MENU_REFRESH_RATE);
+      data->mode = mode;
+
+      g_signal_connect_data (menu_item, "toggled",
+                             G_CALLBACK (on_monitor_menu_radio_toggled_cb), data,
+                             monitor_menu_data_free, 0);
+    }
+
+  g_list_free (modes);
+}
+
+static const char *
+label_for_rotation (CcDisplayRotation rotation)
+{
+  switch (rotation)
+    {
+    case CC_DISPLAY_ROTATION_NONE:
+    case CC_DISPLAY_ROTATION_180_FLIPPED:
+      return C_("Display rotation", "Landscape");
+    case CC_DISPLAY_ROTATION_90:
+    case CC_DISPLAY_ROTATION_270_FLIPPED:
+      return C_("Display rotation", "Portrait Right");
+    case CC_DISPLAY_ROTATION_270:
+    case CC_DISPLAY_ROTATION_90_FLIPPED:
+      return C_("Display rotation", "Portrait Left");
+    case CC_DISPLAY_ROTATION_180:
+    case CC_DISPLAY_ROTATION_FLIPPED:
+      return C_("Display rotation", "Landscape (flipped)");
+    }
+  return "";
+}
+
+static void
+build_rotation_submenu (GtkWidget            *submenu,
+                        CcDisplayArrangement *self,
+                        CcDisplayMonitor     *anchor)
+{
+  static const CcDisplayRotation rotations[] = {
+    CC_DISPLAY_ROTATION_NONE,
+    CC_DISPLAY_ROTATION_90,
+    CC_DISPLAY_ROTATION_270,
+    CC_DISPLAY_ROTATION_180,
+  };
+  CcDisplayRotation current = cc_display_monitor_get_rotation (anchor);
+  GSList *group = NULL;
+  guint i;
+
+  for (i = 0; i < G_N_ELEMENTS (rotations); i++)
+    {
+      MonitorMenuData *data;
+      GtkWidget *item;
+
+      if (!cc_display_monitor_supports_rotation (anchor, rotations[i]))
+        continue;
+
+      item = gtk_radio_menu_item_new_with_label (group, label_for_rotation (rotations[i]));
+      group = gtk_radio_menu_item_get_group (GTK_RADIO_MENU_ITEM (item));
+      gtk_check_menu_item_set_active (GTK_CHECK_MENU_ITEM (item), rotations[i] == current);
+      gtk_widget_show (item);
+      gtk_menu_shell_append (GTK_MENU_SHELL (submenu), item);
+
+      data = monitor_menu_data_new (self, anchor, MONITOR_MENU_ROTATION);
+      data->rotation = rotations[i];
+
+      g_signal_connect_data (item, "toggled",
+                             G_CALLBACK (on_monitor_menu_radio_toggled_cb), data,
+                             monitor_menu_data_free, 0);
+    }
+}
+
+static void
+build_scale_submenu (GtkWidget            *submenu,
+                     CcDisplayArrangement *self,
+                     CcDisplayMonitor     *anchor)
+{
+  CcDisplayMode *current_mode = cc_display_monitor_get_mode (anchor);
+  gdouble current_scale = cc_display_monitor_get_scale (anchor);
+  const gdouble *scales, *scale;
+  gint width, height;
+  GSList *group = NULL;
+
+  if (!current_mode)
+    return;
+
+  cc_display_mode_get_resolution (current_mode, &width, &height);
+
+  for (scales = cc_display_mode_get_supported_scales (current_mode), scale = scales;
+       *scale != 0.0; scale++)
+    {
+      MonitorMenuData *data;
+      GtkWidget *item;
+      g_autofree gchar *label = NULL;
+
+      if (!cc_display_config_is_scaled_mode_valid (self->config, current_mode, *scale) &&
+          current_scale != *scale)
+        continue;
+
+      label = g_strdup_printf ("%d%% (%d \xc3\x97 %d)",
+                               (int) round (*scale * 100),
+                               (int) round (width / *scale),
+                               (int) round (height / *scale));
+
+      item = gtk_radio_menu_item_new_with_label (group, label);
+      group = gtk_radio_menu_item_get_group (GTK_RADIO_MENU_ITEM (item));
+      gtk_check_menu_item_set_active (GTK_CHECK_MENU_ITEM (item), *scale == current_scale);
+      gtk_widget_show (item);
+      gtk_menu_shell_append (GTK_MENU_SHELL (submenu), item);
+
+      data = monitor_menu_data_new (self, anchor, MONITOR_MENU_SCALE);
+      data->scale = *scale;
+
+      g_signal_connect_data (item, "toggled",
+                             G_CALLBACK (on_monitor_menu_radio_toggled_cb), data,
+                             monitor_menu_data_free, 0);
+    }
+}
+
+static void
+build_mirror_submenu (GtkWidget            *submenu,
+                      CcDisplayArrangement *self,
+                      CcDisplayMonitor     *anchor,
+                      GList                *clone_group)
+{
+  GtkWidget *item;
+  GList *monitors, *l;
+  gboolean any_item = FALSE;
+
+  monitors = cc_display_config_get_ui_sorted_monitors (self->config);
+  for (l = monitors; l; l = l->next)
+    {
+      CcDisplayMonitor *output = l->data;
+      MonitorMenuData *data;
+
+      if (output == anchor || !cc_display_monitor_is_active (output))
+        continue;
+
+      item = gtk_check_menu_item_new_with_label (cc_display_monitor_get_display_name (output));
+      gtk_check_menu_item_set_active (GTK_CHECK_MENU_ITEM (item),
+                                      g_list_find (clone_group, output) != NULL);
+      gtk_widget_show (item);
+      gtk_menu_shell_append (GTK_MENU_SHELL (submenu), item);
+
+      data = monitor_menu_data_new (self, anchor, MONITOR_MENU_MIRROR_TOGGLE);
+      data->other = output;
+
+      g_signal_connect_data (item, "toggled",
+                             G_CALLBACK (on_mirror_toggle_cb), data,
+                             monitor_menu_data_free, 0);
+
+      any_item = TRUE;
+    }
+
+  if (!any_item)
+    {
+      item = gtk_menu_item_new_with_label (_("No other displays available"));
+      gtk_widget_set_sensitive (item, FALSE);
+      gtk_widget_show (item);
+      gtk_menu_shell_append (GTK_MENU_SHELL (submenu), item);
+    }
+
+  if (clone_group)
+    {
+      MonitorMenuData *data;
+
+      item = gtk_separator_menu_item_new ();
+      gtk_widget_show (item);
+      gtk_menu_shell_append (GTK_MENU_SHELL (submenu), item);
+
+      item = gtk_menu_item_new_with_label (_("Don\xe2\x80\x99t mirror this display"));
+      gtk_widget_show (item);
+      gtk_menu_shell_append (GTK_MENU_SHELL (submenu), item);
+
+      data = monitor_menu_data_new (self, anchor, MONITOR_MENU_UNMIRROR);
+
+      g_signal_connect_data (item, "activate",
+                             G_CALLBACK (on_unmirror_cb), data,
+                             monitor_menu_data_free, 0);
+    }
+}
+
+static void
+show_monitor_menu (CcDisplayArrangement *self,
+                   CcDisplayMonitor     *anchor,
+                   GdkEventButton       *event)
+{
+  GtkWidget *menu, *item, *submenu;
+  g_autofree gchar *header = NULL;
+  g_autoptr(GList) clone_group = NULL;
+  gboolean effectively_cloned;
+
+  clone_group = cc_display_config_get_clone_group (self->config, anchor);
+  effectively_cloned = cc_display_config_is_cloning (self->config) || clone_group != NULL;
+
+  menu = gtk_menu_new ();
+
+  header = g_strdup_printf ("%s", cc_display_monitor_get_display_name (anchor));
+  item = gtk_menu_item_new_with_label (header);
+  gtk_widget_set_sensitive (item, FALSE);
+  gtk_widget_show (item);
+  gtk_menu_shell_append (GTK_MENU_SHELL (menu), item);
+
+  item = gtk_separator_menu_item_new ();
+  gtk_widget_show (item);
+  gtk_menu_shell_append (GTK_MENU_SHELL (menu), item);
+
+  submenu = append_submenu (menu, _("Resolution"));
+  build_resolution_submenu (submenu, self, anchor);
+
+  submenu = append_submenu (menu, _("Refresh Rate"));
+  if (effectively_cloned)
+    gtk_widget_set_sensitive (gtk_menu_get_attach_widget (GTK_MENU (submenu)), FALSE);
+  else
+    build_refresh_rate_submenu (submenu, self, anchor);
+
+  submenu = append_submenu (menu, _("Rotation"));
+  build_rotation_submenu (submenu, self, anchor);
+
+  submenu = append_submenu (menu, _("Monitor Scale"));
+  build_scale_submenu (submenu, self, anchor);
+
+  item = gtk_separator_menu_item_new ();
+  gtk_widget_show (item);
+  gtk_menu_shell_append (GTK_MENU_SHELL (menu), item);
+
+  submenu = append_submenu (menu, _("Mirror with\xe2\x80\xa6"));
+  build_mirror_submenu (submenu, self, anchor, clone_group);
+
+  g_signal_connect (menu, "selection-done", G_CALLBACK (gtk_widget_destroy), NULL);
+
+#if GTK_CHECK_VERSION (3, 22, 0)
+  gtk_menu_popup_at_pointer (GTK_MENU (menu), (GdkEvent *) event);
+#else
+  gtk_menu_popup (GTK_MENU (menu), NULL, NULL, NULL, NULL, event->button, event->time);
+#endif
+}
+
 static gboolean
 cc_display_arrangement_button_press_event (GtkWidget      *widget,
                                            GdkEventButton *event)
@@ -761,8 +1282,26 @@ cc_display_arrangement_button_press_event (GtkWidget      *widget,
   if (!self->config)
     return FALSE;
 
+  if (event->type != GDK_BUTTON_PRESS)
+    return FALSE;
+
+  /* Right-click: offer to mirror this display onto any other active one
+   * (or several, or to stop mirroring it), without touching the rest. */
+  if (event->button == 3)
+    {
+      output = cc_display_arrangement_find_monitor_at (self, event->x, event->y);
+
+      if (!output || !cc_display_monitor_is_active (output))
+        return FALSE;
+
+      cc_display_arrangement_set_selected_output (self, output);
+      show_monitor_menu (self, output, event);
+
+      return TRUE;
+    }
+
   /* Only handle normal presses of the left mouse button. */
-  if (event->button != 1 || event->type != GDK_BUTTON_PRESS)
+  if (event->button != 1)
     return FALSE;
 
   g_return_val_if_fail (self->drag_active == FALSE, FALSE);
