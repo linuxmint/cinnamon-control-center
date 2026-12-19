@@ -47,6 +47,19 @@ panel_network = shared_library('network',
   install_dir: panels_dir
 )
 
+test('net-device',
+  executable('test-net-device',
+    'test-net-device.c',
+    include_directories: rootInclude,
+    link_with: panel_network,
+    dependencies: [
+      glib,
+      gtk,
+      libnm,
+    ],
+  ),
+)
+
 
 install_data('network.ui',
   install_dir: ui_dir,
