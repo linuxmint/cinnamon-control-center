@@ -598,7 +598,7 @@ cc_display_arrangement_draw (GtkWidget *widget,
   outputs = g_list_copy (cc_display_config_get_monitors (self->config));
   outputs = g_list_sort (outputs, (GCompareFunc) sort_outputs_by_disabled);
 
-  if (cc_display_monitor_is_active (self->selected_output))
+  if (self->selected_output && cc_display_monitor_is_active (self->selected_output))
     {
       outputs = g_list_remove (outputs, self->selected_output);
       if (self->selected_output != NULL)
