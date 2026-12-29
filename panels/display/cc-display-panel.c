@@ -182,6 +182,11 @@ config_ensure_of_type (CcDisplayPanel *panel, CcDisplayConfigType type)
   if (type == current_type)
     return;
 
+  /* The configuration may still be loading (no monitors yet); wait for the
+   * manager's "changed" signal instead of rebuilding in a loop. */
+  if (current_type == CC_DISPLAY_CONFIG_INVALID_NONE)
+    return;
+
   reset_current_config (panel);
 
   outputs = cc_display_config_get_ui_sorted_monitors (panel->current_config);
@@ -883,7 +888,8 @@ reset_current_config (CcDisplayPanel *panel)
           CcDisplayMonitor *output = l->data;
 
           /* Mark any builtin monitor as unusable if the lid is closed. */
-          if (cc_display_monitor_is_builtin (output) && panel->lid_is_closed)
+          if (cc_display_monitor_is_builtin (output) && panel->lid_is_closed
+              && g_list_length (outputs) > 1)
             cc_display_monitor_set_usable (output, FALSE);
         }
     }
